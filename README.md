@@ -15,6 +15,14 @@ Unlike a basic question-answering system, Evidentia combines hybrid retrieval wi
 - **Source References:** Display supporting evidence and document page references.
 - **Interactive Interface:** Ask questions and explore retrieved document chunks through Streamlit.
 
+
+## 🚀 Live Demo
+
+Try Evidentia here: [Open Evidentia](https://evidentiaa.streamlit.app/)
+
+**Every answer. Backed by evidence.**
+
+
 ## Tech Stack
 
 | Component | Technology |
