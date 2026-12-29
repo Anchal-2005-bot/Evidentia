@@ -5,6 +5,9 @@ import re
 import unicodedata
 
 from openai import OpenAI
+from dotenv import load_dotenv
+
+load_dotenv()
 
 
 NO_ANSWER = "I could not find this information in the document."
@@ -175,12 +178,16 @@ IMPORTANT RULES:
    contact details and other requested information accurately.
 4. Answer the question directly. Do not give unrelated facts.
 5. You may paraphrase, but never invent information.
-6. If the question asks what type of document it is,
-   identify it from its structure and contents.
-7. Never output generic placeholder sentences such as
+6. If the question asks what the document is about, identify its
+   document type and main subject using facts from the document.
+7. Keep different facts in separate, short bullets. Do not combine a
+   person's name, year, degree, specialization, skills, and experience
+   into one long sentence. Each bullet must be independently verifiable.
+8. If the question asks what type of document it is, identify it from
+   its structure and contents.
+9. Never output generic placeholder sentences such as
    "Fact copied or accurately extracted from the document."
-8. If the requested information is genuinely absent,
-   return exactly:
+10. If the requested information is genuinely absent, return exactly:
 
 {NO_ANSWER}
 
@@ -211,7 +218,8 @@ Do not repeat the instructions or use placeholder text.
             {"role": "user", "content": user_prompt}
         ],
         temperature=0,
-        max_tokens=300
+        max_tokens=500,
+        reasoning_effort="low",
     )
 
     answer = (
@@ -358,15 +366,11 @@ def extract_claim_sections(answer):
 # Verification
 # ---------------------------------
 
-def judge_claim(claim, retrieved_results):
-    """Verify a claim and ensure its evidence actually supports it."""
 
-    def verdict(
-        status,
-        chunk_id=None,
-        quote=None,
-        method="llm"
-    ):
+def judge_claim(claim, retrieved_results):
+    """Verify a claim and ensure its evidence actually exists in the document."""
+
+    def verdict(status, chunk_id=None, quote=None, method="llm"):
         return {
             "status": status,
             "chunk_id": chunk_id,
@@ -375,138 +379,151 @@ def judge_claim(claim, retrieved_results):
         }
 
     # 1. Exact sentence or list-item match.
-
     chunk_id = find_exact_unit(claim, retrieved_results)
 
     if chunk_id is not None:
-        return verdict(
-            "SUPPORTED",
-            chunk_id,
-            claim.rstrip("."),
-            "exact"
-        )
+        return verdict("SUPPORTED", chunk_id, claim.rstrip("."), "exact")
 
-    # 2. Direct verification of short terms.
-
-    chunk_id, quote = find_term_evidence(
-        claim,
-        retrieved_results
-    )
+    # 2. Direct verification of short, single-term claims.
+    chunk_id, quote = find_term_evidence(claim, retrieved_results)
 
     if chunk_id is not None:
-        return verdict(
-            "SUPPORTED",
-            chunk_id,
-            quote,
-            "exact term match"
-        )
+        return verdict("SUPPORTED", chunk_id, quote, "exact term match")
 
     # 3. Ask Groq to verify paraphrased claims.
+    context = "\n\n".join(result["text"] for result in retrieved_results)
 
-    context = "\n\n".join(
-        result["text"]
-        for result in retrieved_results
-    )
+    prompt = f"""You are a strict evidence verifier for a document question-answering system.
 
-    prompt = f"""DOCUMENT:
+DOCUMENT:
 {context}
 
 CLAIM:
 {claim}
 
-Does the DOCUMENT directly support the entire CLAIM?
+Check whether the DOCUMENT directly supports the entire CLAIM.
 
-Return JSON only:
-{{"quote": "exact text copied from the document, or empty",
-  "verdict": "SUPPORTED" or "PARTIAL" or "UNSUPPORTED"}}
+Return one JSON object with exactly two fields:
+- "quote": one continuous, exact quotation copied from the DOCUMENT.
+- "verdict": one of "SUPPORTED", "PARTIAL", or "UNSUPPORTED".
 
 Rules:
-- SUPPORTED only if the quote directly supports the entire claim.
-- PARTIAL if it supports only part of the claim.
+- SUPPORTED only if the exact quotation directly establishes the whole claim.
+- PARTIAL if the document establishes only part of the claim.
 - UNSUPPORTED if the document does not establish the claim.
-- A related sentence is NOT sufficient evidence.
+- Copy the quote character-for-character from the DOCUMENT.
+- Never invent, paraphrase, or combine separate passages into a quotation.
+- If no suitable quotation exists, use an empty string for quote.
+- Return no text outside the JSON object.
 """
 
-    client = get_groq_client()
-
-    response = client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=[
-            {"role": "user", "content": prompt}
-        ],
-        temperature=0,
-        max_tokens=200,
-        response_format={"type": "json_object"}
-    )
-
-    raw = (
-        response.choices[0].message.content or ""
-    ).strip()
-
-    print("\nClaim:", claim)
-    print("LLM verification:", raw)
-
     try:
+        client = get_groq_client()
+
+        response = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a precise document-grounded verifier. "
+                        "Return only the required structured result."
+                    )
+                },
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0,
+            max_tokens=300,
+            reasoning_effort="low",
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "claim_verification",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "quote": {"type": "string"},
+                            "verdict": {
+                                "type": "string",
+                                "enum": [
+                                    "SUPPORTED",
+                                    "PARTIAL",
+                                    "UNSUPPORTED"
+                                ]
+                            }
+                        },
+                        "required": ["quote", "verdict"],
+                        "additionalProperties": False
+                    }
+                }
+            }
+        )
+
+        message = response.choices[0].message
+        raw = (message.content or "").strip()
+
+        print("\nClaim:", claim)
+        print("LLM verification:", raw)
+
+        if not raw:
+            print(
+                "Verifier returned empty content.",
+                "finish_reason:",
+                response.choices[0].finish_reason,
+                "refusal:",
+                getattr(message, "refusal", None)
+            )
+            return verdict("VERIFIER_ERROR", method="empty model response")
 
         data = json.loads(raw)
 
-        status = str(
-            data["verdict"]
-        ).strip().upper()
+    except json.JSONDecodeError:
+        print("Verifier returned invalid JSON.")
+        return verdict("VERIFIER_ERROR", method="invalid JSON")
 
-        quote = str(
-            data["quote"]
-        ).strip()
+    except Exception as error:
+        print("Claim verifier API error:", repr(error))
+        return verdict(
+            "VERIFIER_ERROR",
+            method=f"Groq verifier error: {type(error).__name__}"
+        )
 
-    except (ValueError, KeyError, TypeError):
-
-        return verdict("VERIFIER_ERROR")
+    status = str(data.get("verdict", "")).strip().upper()
+    quote = str(data.get("quote", "")).strip()
 
     if status == "PARTIAL":
-        return verdict("PARTIAL")
+        return verdict("PARTIAL", method="model partial")
 
     if status != "SUPPORTED":
-        return verdict("UNSUPPORTED")
+        return verdict("UNSUPPORTED", method="model unsupported")
 
-    # 4. Check that the quoted evidence exists in the document.
-
+    # 4. Independently confirm that the exact quotation exists in a retrieved chunk.
     chunk_id = find_quote(quote, retrieved_results)
 
     if chunk_id is None:
         return verdict(
             "UNSUPPORTED",
-            method="quote not in document"
+            method="quote not found verbatim in retrieved document"
         )
 
-    # 5. Check short claims against their supporting evidence.
-
+    # 5. Short claims must be represented by the evidence quote.
     claim_words = normalize_text(claim).split()
     quote_words = set(normalize_text(quote).split())
 
-    if len(claim_words) <= 4:
-
-        if not all(word in quote_words for word in claim_words):
-
-            return verdict(
-                "UNSUPPORTED",
-                method="claim not present in supporting quote"
-            )
-
-    # 6. A causal claim needs causal wording in its evidence.
-
-    if CAUSAL.search(claim) and not CAUSAL.search(quote):
-
+    if len(claim_words) <= 4 and not all(
+        word in quote_words for word in claim_words
+    ):
         return verdict(
             "UNSUPPORTED",
-            method="cause not stated"
+            method="claim not present in supporting quote"
         )
 
-    return verdict(
-        "SUPPORTED",
-        chunk_id,
-        quote
-    )
+    # 6. A causal claim needs causal wording in its evidence.
+    if CAUSAL.search(claim) and not CAUSAL.search(quote):
+        return verdict("UNSUPPORTED", method="cause not stated")
 
+    return verdict("SUPPORTED", chunk_id, quote, "groq + exact quote")
 
 # ---------------------------------
 # Final answer verification
